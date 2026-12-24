@@ -9,6 +9,7 @@ import pytest
 
 from koality_gateway.hooks import (
     HookContext,
+    HookFailure,
     HookPipeline,
     SplitTokenRedactionHook,
     StreamHookProcessor,
@@ -186,13 +187,47 @@ async def test_redaction_state_is_per_request_context() -> None:
     assert contents_from_output(flush_b) == "hello"
 
 
+async def test_pending_buffer_limit_fails_closed_for_continuing_match() -> None:
+    hook = SplitTokenRedactionHook(holdback_window=4, max_pending_chars=32)
+    pipeline = HookPipeline([hook])
+    hooks = pipeline.hooks_for_names([hook.name])
+    ctx = HookContext(request_id="bounded")
+    processor = StreamHookProcessor(pipeline, hooks, ctx)
+    await processor.process([chunk_event("sk-")])
+    await processor.process([chunk_event("a" * 12)])
+    await processor.process([chunk_event("a" * 12)])
+    with pytest.raises(HookFailure) as excinfo:
+        await processor.process([chunk_event("a" * 12)])
+    assert excinfo.value.hook_name == "secret-redaction"
+    state = ctx.state["secret-redaction"]
+    assert all(len(pending) <= 32 for pending in state.pending.values())
+
+
+async def test_large_safe_chunk_releases_without_exceeding_pending_limit() -> None:
+    hook = SplitTokenRedactionHook(holdback_window=4, max_pending_chars=16)
+    text = "A" * 100
+    output, _ = await run_processor(hook, [chunk_event(text), SSEEvent(data="[DONE]")])
+    assert contents_from_output(output) == text
+
+
 def test_invalid_hook_options_rejected() -> None:
     with pytest.raises(ValueError):
         SplitTokenRedactionHook(holdback_window=0)
     with pytest.raises(ValueError):
+        SplitTokenRedactionHook(max_pending_chars=0)
+    with pytest.raises(ValueError):
+        SplitTokenRedactionHook(max_pending_chars=True)
+    with pytest.raises(ValueError):
+        SplitTokenRedactionHook(max_pending_chars="10")
+    with pytest.raises(ValueError):
         SplitTokenRedactionHook(pattern="[")
     with pytest.raises(ValueError):
         SplitTokenRedactionHook(pattern="")
+    with pytest.raises(ValueError):
+        SplitTokenRedactionHook(pattern=".*")
+    with pytest.raises(ValueError):
+        SplitTokenRedactionHook(pattern="a*")
+    assert SplitTokenRedactionHook().max_pending_chars == 4096
 
 
 async def test_parser_to_processor_pipeline_end_to_end() -> None:

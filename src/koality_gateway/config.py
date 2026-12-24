@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from .hooks.redaction import compile_redaction_pattern
+
 ENV_PREFIX = "KOALITY_GATEWAY_"
 LOG_LEVELS = ("critical", "error", "warning", "info", "debug", "trace")
 HOOK_TYPES = ("secret-redaction", "telemetry")
@@ -53,6 +55,7 @@ class HookConfig:
     name: str
     type: str
     holdback_window: int | None = None
+    max_pending_chars: int | None = None
     pattern: str | None = None
     replacement: str | None = None
     max_events: int | None = None
@@ -234,20 +237,32 @@ def _parse_hook(item: Any, where: str) -> HookConfig:
             data,
             where=where,
             required={"name", "type"},
-            allowed={"name", "type", "holdback_window", "pattern", "replacement"},
+            allowed={
+                "name",
+                "type",
+                "holdback_window",
+                "max_pending_chars",
+                "pattern",
+                "replacement",
+            },
         )
         holdback_window = None
         if "holdback_window" in data:
             holdback_window = _expect_int(
                 data["holdback_window"], f"{where}.holdback_window", minimum=1
             )
+        max_pending_chars = None
+        if "max_pending_chars" in data:
+            max_pending_chars = _expect_int(
+                data["max_pending_chars"], f"{where}.max_pending_chars", minimum=1
+            )
         pattern = None
         if "pattern" in data:
             pattern = _expect_str(data["pattern"], f"{where}.pattern")
             try:
-                re.compile(pattern)
-            except re.error as exc:
-                raise ConfigError(f"{where}.pattern: invalid regular expression: {exc}") from exc
+                compile_redaction_pattern(pattern)
+            except ValueError as exc:
+                raise ConfigError(f"{where}.pattern: {exc}") from exc
         replacement = None
         if "replacement" in data:
             if not isinstance(data["replacement"], str):
@@ -257,6 +272,7 @@ def _parse_hook(item: Any, where: str) -> HookConfig:
             name=name,
             type=hook_type,
             holdback_window=holdback_window,
+            max_pending_chars=max_pending_chars,
             pattern=pattern,
             replacement=replacement,
         )
@@ -479,10 +495,14 @@ def validate_config(config: GatewayConfig) -> None:
                 not _is_int(hook.holdback_window) or hook.holdback_window < 1
             ):
                 raise ConfigError(f"hook {hook.name!r}: holdback_window must be >= 1")
+            if hook.max_pending_chars is not None and (
+                not _is_int(hook.max_pending_chars) or hook.max_pending_chars < 1
+            ):
+                raise ConfigError(f"hook {hook.name!r}: max_pending_chars must be >= 1")
             if hook.pattern is not None:
                 try:
-                    re.compile(hook.pattern)
-                except re.error as exc:
+                    compile_redaction_pattern(hook.pattern)
+                except ValueError as exc:
                     raise ConfigError(f"hook {hook.name!r}: invalid pattern: {exc}") from exc
             if hook.max_events is not None:
                 raise ConfigError(f"hook {hook.name!r}: max_events is only valid for telemetry")
@@ -493,6 +513,7 @@ def validate_config(config: GatewayConfig) -> None:
                 raise ConfigError(f"hook {hook.name!r}: max_events must be >= 1")
             if (
                 hook.holdback_window is not None
+                or hook.max_pending_chars is not None
                 or hook.pattern is not None
                 or hook.replacement is not None
             ):

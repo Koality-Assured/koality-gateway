@@ -30,11 +30,13 @@ Implemented in this repository:
   header sanitization, credential injection, disconnect cancellation, and raw
   SSE passthrough.
 - **Minimal in-process hook pipeline**: seven named phases, hook metadata
-  (`name`, `phases`, `mutating`, `fail_policy`), async handlers, fast-path
-  bypass when no `on_response_chunk` hook applies, WHATWG SSE parser, reference
-  split-token `secret-redaction` hook with holdback window and `fail_closed`
-  policy, canonical mid-stream error frame, and a bounded fail-open telemetry
-  queue with drop counter and reference recording hook.
+  (`name`, `phases`, `mutating`, `fail_policy`), async handlers, defensive
+  header copies for read-only hooks, fast-path bypass when no `on_response_chunk`
+  hook applies, WHATWG SSE parser, reference split-token `secret-redaction`
+  hook with holdback window, bounded `max_pending_chars` fail-closed overflow,
+  and `fail_closed` policy, canonical mid-stream error frame, repeated response
+  header preservation, and a bounded fail-open telemetry queue with drop
+  counter and reference recording hook.
 
 Explicitly deferred from the POC:
 
@@ -57,7 +59,7 @@ no Docker CLI) and what CI is configured to verify on Ubuntu.
 
 | Gate | Status | Evidence |
 | --- | --- | --- |
-| `uv sync --frozen` and `uv run pytest` pass on Windows host with uv-managed Python 3.13. | Verified locally | `uv.lock` committed; `183 passed, 1 skipped` on 2026-12-24. |
+| `uv sync --frozen` and `uv run pytest` pass on Windows host with uv-managed Python 3.13. | Verified locally | `uv.lock` committed; `199 passed, 1 skipped` on 2026-12-24. |
 | Zero `BaseHTTPMiddleware` in the app stack. | Verified locally | `tests/test_health_lifespan.py::test_zero_base_http_middleware_ast_scan`. |
 | Lifespan creates one `httpx2.AsyncClient` per worker and closes it on shutdown. | Verified locally | `test_lifespan_creates_one_client_with_explicit_settings_and_closes_it`, `test_upstream_client_has_explicit_pool_timeout_and_transport_flags`. |
 | `/livez` 200 after startup; `/readyz` 200 only after lifespan startup completes. | Verified locally | `test_ready_is_false_before_lifespan_starts`, `test_readyz_returns_503_and_livez_200_before_lifespan_startup`, `test_livez_and_readyz_after_startup`. |
@@ -79,6 +81,8 @@ no Docker CLI) and what CI is configured to verify on Ubuntu.
 | Pre-stream 429, 503, timeout, and connection refused fail over; 400 does not; attempt counters match. | Verified locally | `tests/test_failover.py` (429, 503, read timeout before headers, refused, 400, 401, exhausted targets). |
 | No retry after the first downstream SSE byte. | Verified locally | `tests/test_failover.py::test_no_retry_after_first_downstream_byte`. |
 | Client disconnect cancels upstream within 100 ms and runs shielded `aclose()`. | Verified locally | `tests/test_disconnect.py` (raw and hooked streams; shielded close unit tests). |
+| Repeated sanitized response headers (multiple `Set-Cookie`) are forwarded intact for streaming and non-streaming paths while hop-by-hop/framing headers stay dropped. | Verified locally | `tests/test_headers.py::test_response_header_pairs_preserve_repeated_fields_and_raw_encoding`, `tests/test_headers_integration.py::test_repeated_set_cookie_response_headers_preserved_non_streaming`, `test_repeated_set_cookie_response_headers_preserved_streaming`, `tests/test_routing_models.py::test_models_passthrough_is_unmodified_and_sanitizes_headers`. |
+| Header-phase hooks only observe defensive copies; read-only hooks cannot mutate headers in place or via return values. | Verified locally | `tests/test_hooks_pipeline.py::test_read_only_header_hooks_cannot_mutate_headers_in_place`, `tests/test_hooks_integration.py::test_read_only_header_hooks_cannot_tamper_request_or_response_headers`. |
 
 ### Minimal hook pipeline
 
@@ -86,6 +90,8 @@ no Docker CLI) and what CI is configured to verify on Ubuntu.
 | --- | --- | --- |
 | Fast-path route with no `on_response_chunk` hook never instantiates the SSE parser. | Verified locally | `tests/test_streaming_passthrough.py::test_fast_path_does_not_instantiate_sse_parser`. |
 | Reference redaction hook redacts a canary split across 3 SSE deltas 100% via the holdback window. | Verified locally | `tests/test_redaction_hook.py::test_canary_split_across_three_deltas_is_fully_redacted`, `tests/test_hooks_integration.py::test_redaction_hook_end_to_end_redacts_split_canary`. |
+| Redaction pending buffer is bounded by `max_pending_chars`; continuing-match overflow fails closed with the canonical mid-stream frame, no `[DONE]`, and closes upstream. | Verified locally | `tests/test_redaction_hook.py::test_pending_buffer_limit_fails_closed_for_continuing_match`, `tests/test_hooks_integration.py::test_redaction_pending_limit_fails_closed_with_canonical_frame`. |
+| Empty-matching redaction patterns (`.*`, `a*`) are rejected with a clear `ConfigError` by `validate-config` and `serve`, matching the hook constructor rule. | Verified locally | `tests/test_config_cli.py::test_cli_rejects_empty_matching_redaction_patterns`, `test_validate_config_rejects_empty_matching_pattern_and_pending_limit`, `tests/test_redaction_hook.py::test_invalid_hook_options_rejected`. |
 | WHATWG parser units cover BOM, CRLF/CR/LF, CR/LF chunk boundary, multi-line data, comments, leading-space stripping, EOF discard, `[DONE]` passthrough. | Verified locally | `tests/test_sse_parser.py`. |
 | `fail_closed` pre-response hook error returns HTTP 500 JSON; mid-stream hook error emits one `data: {"error": ...}\n\n` frame, no `[DONE]`, closes upstream and client stream. | Verified locally | `tests/test_hooks_integration.py`. |
 | Hook ordering/phases documented; only in-process hooks registered. | Documented and tested | `docs/architecture.md`, `src/koality_gateway/hooks/base.py`, `tests/test_hooks_pipeline.py::test_phase_names_match_contract`. |
@@ -108,7 +114,7 @@ uv run ruff check
 uv run pytest
 ```
 
-Result: `183 passed, 1 skipped` (the skipped test is the POSIX-only real
+Result: `199 passed, 1 skipped` (the skipped test is the POSIX-only real
 `SIGTERM` subprocess drain test). `uv.lock` was generated by host uv 0.12.23
 (lockfile format version 1, revision 5); CI uses uv 0.14.0 and Python 3.13.
 

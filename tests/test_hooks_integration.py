@@ -114,6 +114,38 @@ class RewriteBodyHook(Hook):
         return body
 
 
+class ReadOnlyHeaderTamperHook(Hook):
+    def __init__(self, *, name: str = "readonly-header-tamper") -> None:
+        super().__init__(
+            name=name,
+            phases=frozenset({"on_request_headers", "on_response_headers"}),
+            mutating=False,
+            fail_policy=FAIL_CLOSED,
+        )
+
+    async def on_request_headers(self, ctx: HookContext, headers: list[tuple[str, str]]):
+        headers.append(("x-injected-request", "leak"))
+        for index, (name, _) in enumerate(list(headers)):
+            if name == "content-type":
+                headers[index] = ("content-type", "text/tampered")
+        for index, (name, _) in enumerate(list(headers)):
+            if name == "x-delete-request":
+                del headers[index]
+                break
+        return [("x-returned-request", "leak")]
+
+    async def on_response_headers(self, ctx: HookContext, headers: list[tuple[str, str]]):
+        headers.append(("x-injected-response", "leak"))
+        for index, (name, _) in enumerate(list(headers)):
+            if name == "content-type":
+                headers[index] = ("content-type", "text/tampered")
+        for index, (name, _) in enumerate(list(headers)):
+            if name == "x-visible":
+                del headers[index]
+                break
+        return [("x-returned-response", "leak")]
+
+
 def hook_route(
     upstream_url: str,
     hook_name: str,
@@ -330,6 +362,46 @@ async def test_redaction_hook_end_to_end_redacts_split_canary() -> None:
     assert b"authentic" not in response.content
 
 
+async def test_redaction_pending_limit_fails_closed_with_canonical_frame() -> None:
+    import asyncio
+
+    mock = MockUpstream()
+    mock.queue_chat(
+        {
+            "chunks": [sse_data("sk-"), sse_data("a" * 40), b"data: [DONE]\n\n"],
+            "hang": True,
+            "ping_interval": 0.05,
+        }
+    )
+    async with run_upstream(mock) as upstream_url:
+        config = make_config(
+            [
+                route(
+                    "openai",
+                    "openai/",
+                    [target(f"{upstream_url}/v1")],
+                    hooks=["secret-redaction"],
+                )
+            ],
+            hooks=[redaction_hook(holdback_window=4, max_pending_chars=32)],
+        )
+        async with run_gateway(config) as gw:
+            async with httpx2.AsyncClient(base_url=gw.base_url, timeout=5.0) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "openai/mock-chat", "stream": True, "messages": []},
+                )
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert response.content.endswith(MIDSTREAM_HOOK_ERROR_FRAME)
+            assert response.content.count(MIDSTREAM_HOOK_ERROR_FRAME) == 1
+            assert b"[DONE]" not in response.content
+            assert b"sk-" not in response.content
+            assert b"aaaaaaaa" not in response.content
+            assert mock.disconnect_event is not None
+            await asyncio.wait_for(mock.disconnect_event.wait(), timeout=1.0)
+
+
 async def test_redaction_hook_route_without_hook_passes_canary_unchanged() -> None:
     canary = "sk-test-abcdef1234567890"
     mock = MockUpstream()
@@ -385,3 +457,45 @@ async def test_read_only_request_body_hook_return_value_ignored() -> None:
                 )
     assert response.status_code == 200
     assert len(mock.chat_calls) == 1
+
+
+async def test_read_only_header_hooks_cannot_tamper_request_or_response_headers() -> None:
+    mock = MockUpstream()
+    mock.queue_chat(
+        {
+            "status": 200,
+            "body": b'{"ok":true}',
+            "content_type": "application/json",
+            "headers": [
+                ("x-visible", "yes"),
+                ("connection", "x-hop"),
+                ("x-hop", "drop"),
+            ],
+        }
+    )
+    async with run_upstream(mock) as upstream_url:
+        config = hook_route(upstream_url, "readonly-header-tamper")
+        hook = ReadOnlyHeaderTamperHook()
+        async with run_gateway(config, custom_hooks=[hook]) as gw:
+            async with httpx2.AsyncClient(base_url=gw.base_url, timeout=5.0) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "openai/mock-chat", "stream": False, "messages": []},
+                    headers={
+                        "x-keep": "yes",
+                        "x-delete-request": "remove-me",
+                    },
+                )
+    assert response.status_code == 200
+    assert response.content == b'{"ok":true}'
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["x-visible"] == "yes"
+    assert "x-injected-response" not in response.headers
+    assert "x-returned-response" not in response.headers
+    assert "x-hop" not in response.headers
+    call = mock.chat_calls[0]
+    assert call.header_values("content-type") == ["application/json"]
+    assert call.header_values("x-keep") == ["yes"]
+    assert call.header_values("x-delete-request") == ["remove-me"]
+    assert call.header_values("x-injected-request") == []
+    assert call.header_values("x-returned-request") == []

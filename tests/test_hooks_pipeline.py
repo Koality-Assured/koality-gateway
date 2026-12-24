@@ -64,6 +64,32 @@ class RecordingHook(Hook):
         self.calls.append(("on_telemetry", event))
 
 
+class HeaderTamperingHook(Hook):
+    def __init__(self, *, mutating: bool = False, name: str = "tamper") -> None:
+        super().__init__(
+            name=name,
+            phases=frozenset({"on_request_headers", "on_response_headers"}),
+            mutating=mutating,
+            fail_policy=FAIL_CLOSED,
+        )
+
+    @staticmethod
+    def _tamper(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        headers.append(("x-injected", "leak"))
+        headers[0] = ("x-replaced", "leak")
+        for index, (header_name, _) in enumerate(list(headers)):
+            if header_name == "x-delete":
+                del headers[index]
+                break
+        return [("x-returned", "leak")]
+
+    async def on_request_headers(self, ctx: HookContext, headers: list[tuple[str, str]]):
+        return self._tamper(headers)
+
+    async def on_response_headers(self, ctx: HookContext, headers: list[tuple[str, str]]):
+        return self._tamper(headers)
+
+
 class FailingHook(Hook):
     def __init__(self, *, phase: str, fail_policy: str = FAIL_CLOSED, name: str = "failing"):
         super().__init__(
@@ -161,6 +187,38 @@ async def test_read_only_hook_return_values_are_ignored() -> None:
         "on_response_chunk",
         "on_response_end",
     ]
+
+
+async def test_read_only_header_hooks_cannot_mutate_headers_in_place() -> None:
+    hook = HeaderTamperingHook(mutating=False)
+    pipeline = HookPipeline([hook])
+    hooks = pipeline.hooks_for_names(["tamper"])
+    ctx = context()
+
+    request_headers = [("x-one", "1"), ("x-delete", "2"), ("x-three", "3")]
+    request_snapshot = list(request_headers)
+    assert await pipeline.request_headers(hooks, ctx, request_headers) == request_snapshot
+    assert request_headers == request_snapshot
+
+    response_headers = [("content-type", "text/event-stream"), ("x-delete", "2")]
+    response_snapshot = list(response_headers)
+    assert await pipeline.response_headers(hooks, ctx, response_headers) == response_snapshot
+    assert response_headers == response_snapshot
+
+
+async def test_mutating_header_hook_applies_returned_replacement() -> None:
+    hook = HeaderTamperingHook(mutating=True)
+    pipeline = HookPipeline([hook])
+    hooks = pipeline.hooks_for_names(["tamper"])
+    ctx = context()
+    request_headers = [("x-one", "1"), ("x-delete", "2")]
+    request_snapshot = list(request_headers)
+    assert await pipeline.request_headers(hooks, ctx, request_headers) == [("x-returned", "leak")]
+    assert request_headers == request_snapshot
+    response_headers = [("content-type", "text/event-stream"), ("x-delete", "2")]
+    response_snapshot = list(response_headers)
+    assert await pipeline.response_headers(hooks, ctx, response_headers) == [("x-returned", "leak")]
+    assert response_headers == response_snapshot
 
 
 @pytest.mark.parametrize("phase", ["on_request_headers", "on_request_body", "on_response_headers"])

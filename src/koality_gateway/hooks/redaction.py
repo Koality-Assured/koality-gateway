@@ -12,8 +12,22 @@ from ..sse import SSEEvent
 from .base import FAIL_CLOSED, Hook, HookContext
 
 DEFAULT_HOLDBACK_WINDOW = 64
+DEFAULT_MAX_PENDING_CHARS = 4096
 DEFAULT_PATTERN = r"sk-[A-Za-z0-9_-]{8,}"
 DEFAULT_REPLACEMENT = "[REDACTED]"
+
+
+def compile_redaction_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile a redaction pattern and reject empty-string matches."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("pattern must be a non-empty regular expression string")
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid regular expression: {exc}") from exc
+    if compiled.search("") is not None:
+        raise ValueError("redaction pattern must not match the empty string")
+    return compiled
 
 
 @dataclass
@@ -38,6 +52,7 @@ class SplitTokenRedactionHook(Hook):
         name: str = "secret-redaction",
         *,
         holdback_window: int = DEFAULT_HOLDBACK_WINDOW,
+        max_pending_chars: int = DEFAULT_MAX_PENDING_CHARS,
         pattern: str = DEFAULT_PATTERN,
         replacement: str = DEFAULT_REPLACEMENT,
     ) -> None:
@@ -51,17 +66,15 @@ class SplitTokenRedactionHook(Hook):
             raise ValueError("holdback_window must be an integer")
         if holdback_window < 1:
             raise ValueError("holdback_window must be >= 1")
-        if not isinstance(pattern, str) or not pattern:
-            raise ValueError("pattern must be a non-empty regular expression string")
+        if isinstance(max_pending_chars, bool) or not isinstance(max_pending_chars, int):
+            raise ValueError("max_pending_chars must be an integer")
+        if max_pending_chars < 1:
+            raise ValueError("max_pending_chars must be >= 1")
         if not isinstance(replacement, str):
             raise ValueError("replacement must be a string")
-        try:
-            self._regex = re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"invalid redaction pattern: {exc}") from exc
-        if self._regex.search("") is not None:
-            raise ValueError("redaction pattern must not match the empty string")
+        self._regex = compile_redaction_pattern(pattern)
         self._window = holdback_window
+        self.max_pending_chars = max_pending_chars
         self._replacement = replacement
 
     def _state(self, ctx: HookContext) -> _RedactionState:
@@ -74,10 +87,19 @@ class SplitTokenRedactionHook(Hook):
     def _redact(self, text: str) -> str:
         return self._regex.sub(self._replacement, text)
 
+    def _set_pending(self, state: _RedactionState, index: int, pending: str) -> None:
+        if len(pending) > self.max_pending_chars:
+            state.pending.pop(index, None)
+            raise ValueError("redaction pending buffer limit exceeded")
+        if pending:
+            state.pending[index] = pending
+        else:
+            state.pending.pop(index, None)
+
     def _release(self, state: _RedactionState, index: int, content: str) -> str:
         pending = state.pending.get(index, "") + content
         if len(pending) <= self._window:
-            state.pending[index] = pending
+            self._set_pending(state, index, pending)
             return ""
         release_end = len(pending) - self._window
         for match in self._regex.finditer(pending):
@@ -87,10 +109,10 @@ class SplitTokenRedactionHook(Hook):
                 release_end = match.start()
                 break
         if release_end <= 0:
-            state.pending[index] = pending
+            self._set_pending(state, index, pending)
             return ""
         emit_raw = pending[:release_end]
-        state.pending[index] = pending[release_end:]
+        self._set_pending(state, index, pending[release_end:])
         return self._redact(emit_raw)
 
     def _flush(self, state: _RedactionState) -> list[SSEEvent]:

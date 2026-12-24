@@ -24,11 +24,12 @@ from .errors import MIDSTREAM_HOOK_ERROR_FRAME, error_response, json_response
 from .headers import (
     MissingCredentialError,
     get_header,
-    headers_to_dict,
+    headers_to_raw_pairs,
     inject_upstream_headers,
     resolve_api_key,
     sanitize_request_headers,
     sanitize_response_headers,
+    with_replaced_header,
 )
 from .hooks import (
     Hook,
@@ -66,6 +67,32 @@ async def close_shielded(resp: httpx2.Response) -> None:
     """Close an upstream response even if the surrounding task is cancelled."""
     with anyio.CancelScope(shield=True):
         await resp.aclose()
+
+
+def _response(
+    body: bytes,
+    status_code: int,
+    headers: list[tuple[str, str]],
+) -> Response:
+    """Build a non-streaming response preserving repeated header pairs."""
+    raw_headers = headers_to_raw_pairs(headers)
+    has_content_length = any(name == b"content-length" for name, _ in raw_headers)
+    if not has_content_length and not (status_code < 200 or status_code in (204, 304)):
+        raw_headers.append((b"content-length", str(len(body)).encode("latin-1")))
+    response = Response(content=body, status_code=status_code)
+    response.raw_headers = raw_headers
+    return response
+
+
+def _streaming_response(
+    generator: AsyncIterator[bytes],
+    status_code: int,
+    headers: list[tuple[str, str]],
+) -> StreamingResponse:
+    """Build a streaming response preserving repeated header pairs."""
+    response = StreamingResponse(generator, status_code=status_code)
+    response.raw_headers = headers_to_raw_pairs(headers)
+    return response
 
 
 def _emit_request_telemetry(
@@ -318,11 +345,7 @@ def create_app(
             attempts=attempts,
             outcome="complete",
         )
-        return Response(
-            content=upstream.content,
-            status_code=upstream.status_code,
-            headers=headers_to_dict(resp_headers),
-        )
+        return _response(upstream.content, upstream.status_code, resp_headers)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
@@ -573,8 +596,7 @@ def create_app(
                 use_hooks = pipeline.has_chunk_hooks(
                     hooks
                 ) and content_type.lower().lstrip().startswith("text/event-stream")
-                response_headers = headers_to_dict(resp_headers)
-                response_headers["content-type"] = content_type
+                stream_headers = with_replaced_header(resp_headers, "content-type", content_type)
                 generator = stream_upstream_response(
                     resp=resp,
                     hooks=hooks,
@@ -585,11 +607,7 @@ def create_app(
                     use_hook_path=use_hooks,
                     status_code=resp.status_code,
                 )
-                return StreamingResponse(
-                    generator,
-                    status_code=resp.status_code,
-                    headers=response_headers,
-                )
+                return _streaming_response(generator, resp.status_code, stream_headers)
 
             try:
                 body_bytes = await resp.aread()
@@ -617,11 +635,7 @@ def create_app(
                 attempts=attempts,
                 outcome="complete",
             )
-            return Response(
-                content=body_bytes,
-                status_code=resp.status_code,
-                headers=headers_to_dict(resp_headers),
-            )
+            return _response(body_bytes, resp.status_code, resp_headers)
 
         return fail_chat(
             route_name,
