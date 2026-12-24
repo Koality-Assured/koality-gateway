@@ -1,0 +1,64 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "upstream": {
+    "max_connections": 500,
+    "max_keepalive_connections": 20,
+    "timeout": {
+      "connect": 5.0,
+      "write": 10.0,
+      "pool": 5.0,
+      "read": 120.0
+    }
+  },
+  "telemetry": {
+    "queue_maxsize": 128
+  },
+  "forwarded_allow_ips": "127.0.0.1,::1",
+  "timeout_graceful_shutdown": 45,
+  "timeout_lame_duck": 5,
+  "allow_unauthenticated_non_loopback": false,
+  "log_level": "info",
+  "access_log": false,
+  "models": {
+    "mode": "passthrough",
+    "route": "openai"
+  },
+  "hooks": [
+    {
+      "name": "secret-redaction",
+      "type": "secret-redaction",
+      "holdback_window": 64
+    },
+    {
+      "name": "telemetry",
+      "type": "telemetry",
+      "max_events": 100
+    }
+  ],
+  "routes": [
+    {
+      "name": "openai",
+      "prefix": "openai/",
+      "strip_prefix": true,
+      "hooks": ["secret-redaction", "telemetry"],
+      "targets": [
+        {
+          "base_url": "https://api.openai.com/v1",
+          "api_key_env": "OPENAI_API_KEY"
+        }
+      ]
+    },
+    {
+      "name": "ollama",
+      "prefix": "ollama/",
+      "strip_prefix": true,
+      "hooks": ["telemetry"],
+      "targets": [
+        {
+          "base_url": "http://127.0.0.1:11434/v1"
+        }
+      ]
+    }
+  ]
+}

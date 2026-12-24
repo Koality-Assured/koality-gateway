@@ -1,0 +1,38 @@
+services:
+  gateway:
+    build: .
+    image: koality-gateway:poc
+    # POC-only opt-in: the container listens on 0.0.0.0 while the host publishes
+    # the port on loopback only (127.0.0.1:8080). Do not expose this port remotely;
+    # this POC has no client authentication.
+    command:
+      - serve
+      - --config
+      - /app/config/example.json
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --allow-unauthenticated-non-loopback
+    ports:
+      - "127.0.0.1:8080:8080"
+    user: "10001:2000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -B
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/livez', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
