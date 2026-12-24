@@ -8,6 +8,7 @@ from koality_gateway.headers import (
     MissingCredentialError,
     get_header,
     headers_to_dict,
+    headers_to_raw_pairs,
     inject_upstream_headers,
     resolve_api_key,
     sanitize_request_headers,
@@ -105,6 +106,33 @@ def test_response_headers_sanitized_and_connection_listed_removed() -> None:
     assert sanitized == [
         ("content-type", "text/event-stream"),
         ("x-visible", "yes"),
+    ]
+
+
+def test_response_header_pairs_preserve_repeated_fields_and_raw_encoding() -> None:
+    raw = [
+        ("set-cookie", "session=one; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT"),
+        ("Set-Cookie", "theme=dark; HttpOnly"),
+        ("connection", "x-secret-hop"),
+        ("x-secret-hop", "drop"),
+        ("content-length", "42"),
+        ("transfer-encoding", "chunked"),
+        ("content-encoding", "gzip"),
+        ("content-type", "application/json"),
+        ("x-visible", "yes"),
+    ]
+    sanitized = sanitize_response_headers(raw)
+    assert sanitized == [
+        ("set-cookie", "session=one; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT"),
+        ("set-cookie", "theme=dark; HttpOnly"),
+        ("content-type", "application/json"),
+        ("x-visible", "yes"),
+    ]
+    assert headers_to_raw_pairs(sanitized) == [
+        (b"set-cookie", b"session=one; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT"),
+        (b"set-cookie", b"theme=dark; HttpOnly"),
+        (b"content-type", b"application/json"),
+        (b"x-visible", b"yes"),
     ]
 
 

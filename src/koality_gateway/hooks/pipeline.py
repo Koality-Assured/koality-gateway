@@ -53,8 +53,11 @@ class HookPipeline:
         for hook in hooks:
             if "on_request_headers" not in hook.phases:
                 continue
-            result = await invoke_hook(hook, "on_request_headers", ctx, current)
-            if isinstance(result, list):
+            # Hooks only ever see a defensive copy of the header pairs; only a
+            # mutating hook's returned replacement list becomes the new value.
+            candidate = list(current)
+            result = await invoke_hook(hook, "on_request_headers", ctx, candidate)
+            if hook.mutating and isinstance(result, list):
                 current = result
         return current
 
@@ -110,8 +113,9 @@ class HookPipeline:
         for hook in hooks:
             if "on_response_headers" not in hook.phases:
                 continue
-            result = await invoke_hook(hook, "on_response_headers", ctx, current)
-            if isinstance(result, list):
+            candidate = list(current)
+            result = await invoke_hook(hook, "on_response_headers", ctx, candidate)
+            if hook.mutating and isinstance(result, list):
                 current = result
         return current
 

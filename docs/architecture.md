@@ -14,13 +14,13 @@ behavior. The vertical slice plan and acceptance status live in
 | `src/koality_gateway/server.py` | `GatewayServer` Uvicorn subclass (`handle_exit` readiness flip), explicit `uvicorn.Config` builder, loop selection, `prepare_server`. |
 | `src/koality_gateway/cli.py` | `serve` and `validate-config` CLI commands. |
 | `src/koality_gateway/routing.py` | Longest-prefix route selection, model prefix stripping, upstream URL join. |
-| `src/koality_gateway/headers.py` | RFC 9110 hop-by-hop and `Connection`-listed header stripping, inbound credential removal, outbound credential injection, response header sanitization. |
+| `src/koality_gateway/headers.py` | RFC 9110 hop-by-hop and `Connection`-listed header stripping, inbound credential removal, outbound credential injection, response header sanitization, and duplicate-preserving raw header pair encoding. |
 | `src/koality_gateway/sse.py` | Incremental WHATWG SSE parser and event/comment serializer. |
 | `src/koality_gateway/errors.py` | OpenAI-style JSON error responses and the canonical mid-stream hook failure frame. |
 | `src/koality_gateway/upstream.py` | Shared `httpx2.AsyncClient` factory with explicit limits, timeouts, and transport flags. |
 | `src/koality_gateway/hooks/base.py` | Hook contract, 7 phase names, `HookContext`, `HookFailure`, failure-policy dispatch helper. |
 | `src/koality_gateway/hooks/pipeline.py` | `HookPipeline` phase dispatcher and `StreamHookProcessor` for parsed SSE events. |
-| `src/koality_gateway/hooks/redaction.py` | Reference split-token `sk-...` redaction hook with holdback window and flush behavior. |
+| `src/koality_gateway/hooks/redaction.py` | Reference split-token `sk-...` redaction hook with holdback window, bounded pending buffer, and flush behavior. |
 | `src/koality_gateway/hooks/telemetry.py` | Bounded non-blocking `TelemetryQueue` and reference read-only `TelemetryRecordingHook`. |
 | `src/koality_gateway/hooks/factory.py` | Builds built-in hooks from validated config. |
 
@@ -94,8 +94,12 @@ Tests: `tests/test_health_lifespan.py`, `tests/test_drain.py`,
 
 Sanitized upstream response headers use the same hop-by-hop and
 `Connection`-listed removal and also drop `content-length`, `transfer-encoding`,
-and `content-encoding`; the gateway re-frames responses. `on_response_headers`
-hooks run before response headers are sent; fail-closed errors return 500 JSON.
+and `content-encoding`; the gateway re-frames responses. Repeated response
+fields such as multiple `Set-Cookie` headers are preserved by encoding the
+sanitized header pairs as raw ASGI response headers for both streaming and
+non-streaming responses; non-streaming bodies get a gateway-computed
+`content-length`. `on_response_headers` hooks run before response headers are
+sent; fail-closed errors return 500 JSON.
 
 Tests: `tests/test_routing_models.py`, `tests/test_headers.py`,
 `tests/test_headers_integration.py`, `tests/test_failover.py`.
@@ -169,7 +173,9 @@ Every hook is an in-process `Hook` with metadata:
   `on_response_chunk`, `on_telemetry`. A declared phase must have a matching
   async method.
 - `mutating` (boolean): read-only hooks have return values ignored by the
-  dispatcher; mutating hooks can replace values.
+  dispatcher and receive defensive copies of header lists, so in-place edits
+  cannot change outbound headers; mutating hooks replace values via their
+  returned list.
 - `fail_policy`: `fail_closed` or `fail_open`.
 
 Dispatcher behavior:
@@ -206,18 +212,28 @@ emitted as a synthetic chunk event before `[DONE]`. At EOF the same flush runs
 from `on_response_end`. Per-request state lives in `HookContext.state`, so hook
 instances are safe to share across concurrent requests.
 
+Retained pending text per choice index is bounded by `max_pending_chars`
+(default 4096). If a continuing match (for example a never-ending `sk-...`
+token) would keep pending text above that limit, `_release` raises; because the
+hook is `fail_closed`, the dispatcher raises `HookFailure`, the stream emits
+the canonical mid-stream error frame with no `[DONE]`, and the upstream
+response is closed. This bound applies even with a tiny holdback window.
+
 If redaction finds nothing to change in an event, the original event passes
 through. Choice chunks whose content is still held emit `delta.content: ""`
 while preserving other fields. The default pattern is
 `sk-[A-Za-z0-9_-]{8,}`; an incomplete token shorter than the pattern at EOF is
-flushed unchanged (it is not a complete match).
+flushed unchanged (it is not a complete match). The hook constructor and
+config validation share `compile_redaction_pattern`, which rejects patterns
+matching the empty string (such as `.*` or `a*`).
 
 Tests: `tests/test_redaction_hook.py`.
 
 ### Mid-stream fail-closed framing
 
 Once a streaming response has started, HTTP status is already committed as 200.
-On a fail-closed chunk/end hook error the gateway yields exactly one frame:
+On a fail-closed chunk/end hook error (including redaction pending-buffer
+overflow) the gateway yields exactly one frame:
 
 ```text
 data: {"error":{"message":"response hook failed","type":"gateway_hook_error","code":"hook_failed"}}
@@ -264,7 +280,12 @@ Tests: `tests/test_routing_models.py`.
 duplicate route names or prefixes, routes without targets or with more than 3
 targets, non-http(s) or credential-bearing `base_url` values, invalid
 `api_key_env` names, unknown hook references/types/options, wildcard or invalid
-`forwarded_allow_ips`, non-positive timeouts, and out-of-range ports/integers.
+`forwarded_allow_ips`, non-positive timeouts, out-of-range ports/integers,
+invalid redaction patterns including empty-string matches, and non-positive
+redaction limits (`holdback_window`, `max_pending_chars`). Config parsing,
+dataclass-level validation, and the redaction hook constructor share the same
+empty-match rule, so both `validate-config` and `serve` reject patterns such
+as `.*` with a clear `ConfigError` before hooks are built.
 
 `validate_bind` allows loopback hosts (`127.0.0.0/8`, `::1`, `localhost`) and
 refuses anything else unless `allow_unauthenticated_non_loopback` is true (via

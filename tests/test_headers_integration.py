@@ -194,3 +194,83 @@ async def test_upstream_response_headers_are_sanitized_streaming() -> None:
     assert "connection" not in response.headers
     assert "content-encoding" not in response.headers
     assert "content-length" not in response.headers
+
+
+async def test_repeated_set_cookie_response_headers_preserved_non_streaming() -> None:
+    mock = MockUpstream()
+    cookies = [
+        "session=one; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+        "theme=dark; HttpOnly",
+    ]
+    mock.queue_chat(
+        {
+            "status": 200,
+            "body": b'{"ok":true}',
+            "content_type": "application/json",
+            "headers": [
+                ("set-cookie", cookies[0]),
+                ("set-cookie", cookies[1]),
+                ("connection", "x-hop-close"),
+                ("x-hop-close", "drop"),
+                ("content-encoding", "identity"),
+                ("x-visible", "yes"),
+            ],
+        }
+    )
+    async with run_upstream(mock) as upstream_url:
+        config = make_config([route("openai", "openai/", [target(f"{upstream_url}/v1")])])
+        async with run_gateway(config) as gw:
+            async with httpx2.AsyncClient(base_url=gw.base_url, timeout=5.0) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "openai/mock-chat", "stream": False, "messages": []},
+                )
+    assert response.status_code == 200
+    assert response.content == b'{"ok":true}'
+    assert response.headers.get_list("set-cookie") == cookies
+    assert response.headers["content-type"] == "application/json"
+    assert int(response.headers["content-length"]) == len(b'{"ok":true}')
+    assert response.headers["x-visible"] == "yes"
+    assert "x-hop-close" not in response.headers
+    assert "connection" not in response.headers
+    assert "content-encoding" not in response.headers
+
+
+async def test_repeated_set_cookie_response_headers_preserved_streaming() -> None:
+    mock = MockUpstream()
+    cookies = [
+        "session=one; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+        "theme=dark; HttpOnly",
+    ]
+    mock.queue_chat(
+        {
+            "status": 200,
+            "content_type": "text/event-stream; charset=utf-8",
+            "chunks": [b"data: hello\n\n", b"data: [DONE]\n\n"],
+            "headers": [
+                ("set-cookie", cookies[0]),
+                ("set-cookie", cookies[1]),
+                ("connection", "x-hop-close"),
+                ("x-hop-close", "drop"),
+                ("content-encoding", "identity"),
+                ("x-visible", "yes"),
+            ],
+        }
+    )
+    async with run_upstream(mock) as upstream_url:
+        config = make_config([route("openai", "openai/", [target(f"{upstream_url}/v1")])])
+        async with run_gateway(config) as gw:
+            async with httpx2.AsyncClient(base_url=gw.base_url, timeout=5.0) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "openai/mock-chat", "stream": True, "messages": []},
+                )
+    assert response.status_code == 200
+    assert response.content == b"data: hello\n\ndata: [DONE]\n\n"
+    assert response.headers.get_list("set-cookie") == cookies
+    assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+    assert "content-length" not in response.headers
+    assert response.headers["x-visible"] == "yes"
+    assert "x-hop-close" not in response.headers
+    assert "connection" not in response.headers
+    assert "content-encoding" not in response.headers

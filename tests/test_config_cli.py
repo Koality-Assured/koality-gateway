@@ -19,6 +19,7 @@ from koality_gateway.config import (
     parse_config,
     resolve_config,
     validate_bind,
+    validate_config,
 )
 from koality_gateway.server import build_uvicorn_config, prepare_server, select_loop
 
@@ -110,7 +111,10 @@ def test_full_config_roundtrip() -> None:
         allow_unauthenticated_non_loopback=True,
         log_level="DEBUG",
         access_log=True,
-        hooks=[redaction_hook(holdback_window=32), telemetry_hook(max_events=5)],
+        hooks=[
+            redaction_hook(holdback_window=32, max_pending_chars=128),
+            telemetry_hook(max_events=5),
+        ],
         models={"mode": "synthesize", "models": ["a", "b"]},
     )
     data["routes"][0]["hooks"] = ["secret-redaction", "telemetry"]
@@ -130,6 +134,7 @@ def test_full_config_roundtrip() -> None:
     assert config.access_log is True
     assert config.routes[0].hooks == ("secret-redaction", "telemetry")
     assert config.hooks[0].holdback_window == 32
+    assert config.hooks[0].max_pending_chars == 128
     assert config.hooks[1].max_events == 5
 
 
@@ -207,6 +212,26 @@ def test_full_config_roundtrip() -> None:
             "invalid regular expression",
         ),
         (
+            lambda d: d.update(hooks=[{"name": "x", "type": "secret-redaction", "pattern": ".*"}]),
+            "must not match the empty string",
+        ),
+        (
+            lambda d: d.update(hooks=[{"name": "x", "type": "secret-redaction", "pattern": "a*"}]),
+            "must not match the empty string",
+        ),
+        (
+            lambda d: d.update(
+                hooks=[{"name": "x", "type": "secret-redaction", "max_pending_chars": 0}]
+            ),
+            "max_pending_chars",
+        ),
+        (
+            lambda d: d.update(
+                hooks=[{"name": "x", "type": "secret-redaction", "max_pending_chars": True}]
+            ),
+            "integer",
+        ),
+        (
             lambda d: d.update(hooks=[{"name": "x", "type": "secret-redaction", "max_events": 1}]),
             "unknown key",
         ),
@@ -254,6 +279,49 @@ def test_invalid_configs_raise_config_error(mutate: Any, match: str) -> None:
     mutate(data)
     with pytest.raises(ConfigError, match=match):
         parse_config(data)
+
+
+def test_validate_config_rejects_empty_matching_pattern_and_pending_limit() -> None:
+    config = parse_config(
+        minimal_data(hooks=[redaction_hook(pattern="sk-[0-9]+", max_pending_chars=64)])
+    )
+    bad_pattern = dataclasses.replace(config.hooks[0], pattern=".*")
+    with pytest.raises(ConfigError, match="must not match the empty string"):
+        validate_config(dataclasses.replace(config, hooks=(bad_pattern,)))
+    bad_pending = dataclasses.replace(config.hooks[0], max_pending_chars=0)
+    with pytest.raises(ConfigError, match="max_pending_chars"):
+        validate_config(dataclasses.replace(config, hooks=(bad_pending,)))
+
+
+@pytest.mark.parametrize("pattern", [".*", "a*"])
+def test_cli_rejects_empty_matching_redaction_patterns(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pattern: str,
+) -> None:
+    config_path = tmp_path / "gateway.json"
+    data = minimal_data(
+        hooks=[redaction_hook(pattern=pattern)],
+        routes=[
+            route(
+                "openai",
+                "openai/",
+                [target("http://127.0.0.1:9/v1")],
+                hooks=["secret-redaction"],
+            )
+        ],
+    )
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ConfigError, match="must not match the empty string"):
+        load_config_file(config_path)
+    for command in ("validate-config", "serve"):
+        assert main([command, "--config", str(config_path)], env={}) == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        err = captured.err
+        assert "hooks[0].pattern" in err
+        assert "must not match the empty string" in err
+        assert "Traceback" not in err
 
 
 def test_models_passthrough_route_validated() -> None:

@@ -64,6 +64,15 @@ container smoke runs in `.github/workflows/ci.yml` on Ubuntu. The real POSIX
   `x-api-key`, `x-goog-api-key`) *before* request hooks and *before* injecting
   the target's upstream credential from `api_key_env`. Never log header values
   or secrets.
+- **Repeated response headers and hook isolation.** Preserve repeated sanitized
+  response header pairs (for example multiple `Set-Cookie`) via raw ASGI
+  headers while still dropping hop-by-hop, `Connection`-listed, and framing
+  headers. Header phases pass defensive copies to hooks; read-only hooks'
+  in-place edits and return values are ignored.
+- **Bounded redaction holdback.** `max_pending_chars` (default 4096, positive
+  integer) bounds retained redaction pending text; overflow fails closed with
+  the canonical mid-stream error frame and no `[DONE]`. Patterns matching the
+  empty string are rejected by both config validation and the hook constructor.
 - **Readiness flips before drain.** Keep `GatewayServer.handle_exit` setting
   `app.state.ready = False` before `super().handle_exit(...)`. Do not move
   readiness to lifespan shutdown; Uvicorn calls lifespan shutdown only after

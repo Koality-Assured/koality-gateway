@@ -218,6 +218,8 @@ async def test_models_passthrough_is_unmodified_and_sanitizes_headers(
                 ("connection", "x-hop-response"),
                 ("x-hop-response", "drop"),
                 ("x-visible", "yes"),
+                ("set-cookie", "session=one; Path=/"),
+                ("set-cookie", "theme=dark; HttpOnly"),
             ],
         }
     )
@@ -249,6 +251,10 @@ async def test_models_passthrough_is_unmodified_and_sanitizes_headers(
     assert response.content == raw_body
     assert response.headers["content-type"] == "application/json"
     assert response.headers["x-visible"] == "yes"
+    assert response.headers.get_list("set-cookie") == [
+        "session=one; Path=/",
+        "theme=dark; HttpOnly",
+    ]
     assert "x-hop-response" not in response.headers
     assert len(mock.models_calls) == 1
     call = mock.models_calls[0]

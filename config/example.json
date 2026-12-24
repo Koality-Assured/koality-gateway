@@ -28,7 +28,8 @@
     {
       "name": "secret-redaction",
       "type": "secret-redaction",
-      "holdback_window": 64
+      "holdback_window": 64,
+      "max_pending_chars": 4096
     },
     {
       "name": "telemetry",

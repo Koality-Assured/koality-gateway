@@ -101,8 +101,10 @@ Schema summary (full example in [config/example.json](config/example.json)):
   `base_url` and optional `api_key_env` (an environment variable **name**, never
   a secret value).
 - `hooks[]`: in-process hooks by `name` and `type`. Supported types are
-  `secret-redaction` (`holdback_window`, `pattern`, `replacement`) and
-  `telemetry` (`max_events`).
+  `secret-redaction` (`holdback_window` default 64, `max_pending_chars` default
+  4096, `pattern`, `replacement`) and `telemetry` (`max_events`). Redaction
+  patterns must not match the empty string; config validation rejects invalid
+  or empty-matching patterns and non-positive limits before startup.
 - `models`: `{"mode": "passthrough", "route": "openai"}` or
   `{"mode": "synthesize", "models": ["openai/mock-chat"]}`.
 - `upstream`: `max_connections`, `max_keepalive_connections`, and `timeout`
@@ -225,7 +227,11 @@ Deferred to later slices (not in this POC):
   all `Connection` headers are removed case-insensitively, then inbound
   `authorization`, `x-api-key`, and `x-goog-api-key` are removed. Upstream
   response headers are sanitized the same way; framing headers are dropped so
-  the gateway re-frames responses.
+  the gateway re-frames responses. Repeated response fields such as multiple
+  `Set-Cookie` headers are preserved as separate raw header pairs.
+- **Hook boundary.** Header phases pass defensive copies to hooks. Read-only
+  hooks cannot mutate headers in place and their return values are ignored;
+  only mutating hooks' returned replacement lists are applied.
 - **Transport defaults.** Redirects disabled, HTTP/2 disabled, ambient proxy
   environment variables ignored (`trust_env=False`), outbound
   `accept-encoding: identity` so passthrough bytes are not silently decoded,
@@ -244,12 +250,14 @@ Deferred to later slices (not in this POC):
   `compose.yaml` uses a read-only root filesystem, `tmpfs` at `/tmp` with
   `noexec,nosuid`, `cap_drop: ALL`, `no-new-privileges:true`, and a loopback
   host port mapping.
-- Redaction is a reference POC hook: patterns longer than the holdback window
-  or adversarial never-ending token prefixes are held until the stream ends.
-  The built-in pattern targets `sk-...` tokens in OpenAI chat completion
-  `delta.content` text. Chunk hooks (including redaction) apply only to
-  streaming SSE responses; non-streaming responses and non-SSE bodies are
-  forwarded without chunk-hook inspection in this POC.
+- Redaction is a reference POC hook: `holdback_window` holds back trailing text,
+  and `max_pending_chars` (default 4096, per choice index) bounds retained
+  pending text. A continuing match that would exceed the bound fails closed with
+  the canonical mid-stream error frame, no `[DONE]`, and closes the upstream,
+  even with a tiny holdback window. The built-in pattern targets `sk-...` tokens
+  in OpenAI chat completion `delta.content` text. Chunk hooks (including
+  redaction) apply only to streaming SSE responses; non-streaming responses and
+  non-SSE bodies are forwarded without chunk-hook inspection in this POC.
 
 ## Testing
 
@@ -273,14 +281,17 @@ Coverage highlights:
   synthesized shape.
 - Header sanitization including `Connection: Authorization` and
   `Connection: X-Api-Key` smuggling, outbound credential injection, missing
-  credential handling, and response header sanitization.
+  credential handling, repeated response header preservation (multiple
+  `Set-Cookie` on streaming and non-streaming responses), and read-only header
+  hook isolation.
 - Failover on 429, 503, timeout before response headers, and connection
   refused; 400/401 no failover; no retry after the first downstream SSE byte.
 - Byte-identical raw SSE passthrough across BOM, CRLF/CR/LF, split UTF-8, and
   comments; fast-path test asserting the SSE parser is never instantiated.
 - WHATWG parser edge cases, split-token canary redaction across three deltas,
   multiple choice indexes, EOF flush, fail-closed pre-response and mid-stream
-  framing, fail-open behavior, and bounded non-blocking telemetry overflow.
+  framing, bounded redaction pending-buffer overflow, empty-matching pattern
+  rejection, fail-open behavior, and bounded non-blocking telemetry overflow.
 - Static checks for Dockerfile, compose hardening, and CI workflow.
 
 Container build and hardened container smoke checks run in CI on Ubuntu; Docker

@@ -105,11 +105,18 @@ def sanitize_response_headers(
 
 
 def headers_to_dict(headers: Iterable[tuple[str, str]]) -> dict[str, str]:
-    """Collapse a sanitized header list into a mapping for Starlette responses."""
+    """Collapse a sanitized header list into a single-value mapping."""
     result: dict[str, str] = {}
     for name, value in headers:
         result[name] = value
     return result
+
+
+def headers_to_raw_pairs(
+    headers: Iterable[tuple[str, str]],
+) -> list[tuple[bytes, bytes]]:
+    """Encode ordered header pairs, preserving repeated field names."""
+    return [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in headers]
 
 
 def get_header(headers: Iterable[tuple[str, str]], name: str) -> str | None:
