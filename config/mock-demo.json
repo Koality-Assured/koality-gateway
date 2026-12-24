@@ -1,0 +1,63 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "upstream": {
+    "max_connections": 100,
+    "max_keepalive_connections": 20,
+    "timeout": {
+      "connect": 2.0,
+      "write": 5.0,
+      "pool": 2.0,
+      "read": 30.0
+    }
+  },
+  "telemetry": {
+    "queue_maxsize": 64
+  },
+  "forwarded_allow_ips": "127.0.0.1,::1",
+  "timeout_graceful_shutdown": 45,
+  "timeout_lame_duck": 2,
+  "allow_unauthenticated_non_loopback": false,
+  "log_level": "info",
+  "access_log": false,
+  "models": {
+    "mode": "synthesize",
+    "models": ["openai/mock-chat", "ollama/mock-chat"]
+  },
+  "hooks": [
+    {
+      "name": "secret-redaction",
+      "type": "secret-redaction",
+      "holdback_window": 64
+    },
+    {
+      "name": "telemetry",
+      "type": "telemetry",
+      "max_events": 100
+    }
+  ],
+  "routes": [
+    {
+      "name": "openai",
+      "prefix": "openai/",
+      "strip_prefix": true,
+      "hooks": ["secret-redaction", "telemetry"],
+      "targets": [
+        {
+          "base_url": "http://127.0.0.1:9001/v1"
+        }
+      ]
+    },
+    {
+      "name": "ollama",
+      "prefix": "ollama/",
+      "strip_prefix": true,
+      "hooks": ["telemetry"],
+      "targets": [
+        {
+          "base_url": "http://127.0.0.1:9002/v1"
+        }
+      ]
+    }
+  ]
+}

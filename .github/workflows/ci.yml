@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, Python 3.13)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv 0.14.0
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.14.0"
+          enable-cache: true
+      - name: Sync locked environment
+        run: uv sync --frozen --python 3.13
+      - name: Lint
+        run: uv run --frozen ruff check
+      - name: Test
+        run: uv run --frozen pytest
+
+  container:
+    name: container build and hardened smoke (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t koality-gateway:ci .
+      - name: Run hardened container as non-root and check probes
+        run: |
+          docker run -d --name kgw-ci \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --user 10001:2000 \
+            -p 127.0.0.1:18080:8080 \
+            koality-gateway:ci \
+            serve --config /app/config/example.json --host 0.0.0.0 --port 8080 --allow-unauthenticated-non-loopback
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/livez >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          uid_gid="$(docker exec kgw-ci python -B -c 'import os; print(os.getuid(), os.getgid())')"
+          echo "container uid/gid: ${uid_gid}"
+          test "${uid_gid}" = "10001 2000"
+          curl -fsS http://127.0.0.1:18080/livez
+          curl -fsS http://127.0.0.1:18080/readyz
+          docker stop --time 10 kgw-ci
+          docker logs kgw-ci
